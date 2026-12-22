@@ -1,0 +1,37 @@
+#ifndef PE1_FIELD_SFX_H
+#define PE1_FIELD_SFX_H
+
+#include "pe1/field_actor.h"
+
+typedef unsigned char FieldSfxU8;
+typedef unsigned short FieldSfxU16;
+
+typedef struct FieldSfxQueueEntry {
+    FieldSfxU16 typeId;
+    FieldSfxU8 subId;
+    FieldSfxU8 taskArgument;
+    /* Enqueued as a word; dispatch reads only its first (low) byte. */
+    union { int word; FieldSfxU8 id; } actorSelector;
+    int taskValue;
+} FieldSfxQueueEntry;
+
+PE1_STATIC_ASSERT(sizeof(FieldSfxQueueEntry) == 12, field_sfx_entry_size);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(FieldSfxQueueEntry, actorSelector) == 4,
+                  field_sfx_selector_offset);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(FieldSfxQueueEntry, taskValue) == 8,
+                  field_sfx_value_offset);
+
+/* Script opcode operands point to the event type and two byte arguments. */
+typedef int *FieldSfxScriptArgs[3]; /* type ID, sub ID, task argument */
+PE1_STATIC_ASSERT(sizeof(FieldSfxScriptArgs) == sizeof(void *) * 3, field_sfx_script_args_size);
+int Script_PlayFieldSfx(FieldSfxScriptArgs args);
+
+void Scene_UpdateEntityList(void);
+void Script_ClearSfxTable(void);
+void Script_QueueFieldSfx(int taskArgument, int subId, int typeId,
+                        int taskValue, int actorSelector);
+
+extern FieldSfxU8 g_FieldSfxQueueCount;
+extern FieldSfxQueueEntry g_FieldSfxQueue[28];
+
+#endif /* PE1_FIELD_SFX_H */

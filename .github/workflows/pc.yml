@@ -1,0 +1,541 @@
+name: native-c
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release or draft tag for Windows package startup smoke
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Fetch PsyZ and SDL
+        run: |
+          git submodule update --init third_party/psyz
+          git -C third_party/psyz submodule update --init external/SDL
+      - name: Build the native target
+        run: |
+          cmake -S . -B build -DBUILD_TESTING=ON -DPE_MODS=ON
+          # Unbounded make -j runs the runner out of processes (posix_spawn EAGAIN) on large trees.
+          cmake --build build --parallel "$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Verify the macOS application bundle holds no translated files
+        run: |
+          cmake -S . -B build -DPE_MACOS_BUNDLE=ON
+          cmake --build build --target parasite-eve-pc --parallel
+          python3 - <<'PYBUNDLE'
+          import plistlib
+          from pathlib import Path
+          contents = Path('build/Parasite Eve.app/Contents')
+          info = plistlib.loads((contents / 'Info.plist').read_bytes())
+          assert (contents / 'MacOS' / info['CFBundleExecutable']).is_file()
+          # A release ships no language packs: players add their own .pelang files.
+          assert not list(Path('build').glob('lang/*.pelang'))
+          assert not list(contents.rglob('*.pelang'))
+          PYBUNDLE
+
+      - name: Verify opt-in melee build and native combat regressions
+        run: |
+          cmake -S . -B build -DPE_MELEE_PROTOTYPE=ON
+          cmake --build build --target test-original-actor-animation test-mod-combat-presets --parallel 4
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(prototype-melee-damage-rules|mod-combat-presets|original-game-actor-animation)$'
+
+  linux-no-downloads:
+    # PE_DESKTOP_MOD_DOWNLOADS=OFF (the PS5-style host): no libcurl installed, so any curl use outside
+    # the option fails the build. Screenshots and Wardrobe packs still build with cJSON and miniz.
+    # It also builds the opt-in mods (PE_EXTRA_MODS), which no other job compiles. Nothing here is
+    # packaged, so they never reach a release.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PSYZ_HEADLESS: '1'
+      SDL_AUDIODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Install Linux build dependencies (no libcurl)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libdecor-0-dev libvulkan-dev libxtst-dev libxinerama-dev wayland-protocols libdrm-dev libgbm-dev libgles2-mesa-dev
+      - name: Fetch PsyZ and SDL
+        run: |
+          git submodule update --init third_party/psyz
+          git -C third_party/psyz submodule update --init external/SDL
+      - name: Build and verify without downloads, with the opt-in mods
+        run: |
+          cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DPE_MODS=ON -DPE_DESKTOP_MOD_DOWNLOADS=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DPE_EXTRA_MODS=pe_assists;pe_bp;pe_challenges;pe_hello"
+          cmake --build build --parallel 4
+          ./build/parasite-eve-pc --help
+          ctest --test-dir build --output-on-failure --no-tests=error -R "^(host-settings|original-game-save-safety|mod-settings-save-safety|mod-save-records|mod-crash-save-tail|mod-preserve-save-tail|mod-inventory|mod-skin-bounds|mod-challenge-start)$"
+
+  linux:
+    name: linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PSYZ_HEADLESS: '1'
+      SDL_AUDIODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libcurl4-openssl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libdecor-0-dev libvulkan-dev libxtst-dev libxinerama-dev wayland-protocols libdrm-dev libgbm-dev libgles2-mesa-dev
+          sudo apt-get install -y python3-pil webp
+      - name: Verify HD pack authoring
+        run: |
+          /usr/bin/python3 tests/hd_pack_png.py
+          /usr/bin/python3 tests/hd_pack_webp.py
+      - name: Fetch PsyZ and SDL
+        run: |
+          git submodule update --init third_party/psyz
+          git -C third_party/psyz submodule update --init external/SDL
+      - name: Build and verify Linux ${{ matrix.arch }}
+        run: |
+          cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DPE_MODS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build --parallel 4
+          ./build/parasite-eve-pc --help
+          ctest --test-dir build --output-on-failure --no-tests=error --output-junit linux-source-only.xml -R '^(original-game-(actor-distance|akao-layout|math|gte|gte-pgxp-ownership|cd-media|animation|transforms|projection|hierarchy|input-rules|pools|nodes|queue|expression|contact|movement|movie-audio-lock-order|spu-(mix-headroom|pitch-modulation|noise|live-adsr|register-serialization|hardware-reference))|host-settings|vsync-display-selection|hd-mod-download-safety|original-game-save-safety|mod-settings-save-safety|pe-mod-frequency)$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R "^(text-render|host-mouse-input|mod-lang-many-letters|original-m273-landing-cycle|original-callback-allocation-failure|original-m273-effect-pointers|original-menu-call-abi|original-game-pulled-sprite|host-crash-report|mod-crash-save-tail|mod-preserve-save-tail|mod-save-records|mod-save-registration-bounds|mod-rebalance-(vanilla|saved-vanilla|scoped|poison)|mod-atb|mod-combine|mod-panacea-off|mod-pe-(vanilla|saved-vanilla|cost|actor)|mod-inventory|mod-inventory-menu)$"
+          ctest --test-dir build --output-on-failure --no-tests=error --output-junit mod-features.xml -R "^mod-(loot|debug-control|wayne-handin|junk-counter|armor-effect-display|catalog-rules|catalog-menu|requisition|smoke|fonts|skin-bounds|collection|model|present|stage|lang-pack|lang-bundle|lang-names|lang-font|lang-selection)$"
+          python3 - <<'PYTEST'
+          import xml.etree.ElementTree as E
+          r = E.parse('build/linux-source-only.xml')
+          assert len(r.findall('.//testcase')) == 30
+          assert not any(r.findall('.//' + tag) for tag in ['skipped', 'failure', 'error'])
+          r = E.parse('build/mod-features.xml')
+          assert len(r.findall('.//testcase')) == 20
+          assert not any(r.findall('.//' + tag) for tag in ['skipped', 'failure', 'error'])
+          PYTEST
+      - name: Verify and build save editor
+        env:
+          PE_MOD_SAVE_ORACLE: ${{ github.workspace }}/build/mods/test-editor-mod-save
+        run: |
+          cargo test --manifest-path save-editor/Cargo.toml --locked
+          cargo build --manifest-path save-editor/Cargo.toml --locked --release
+      - name: Package Linux ${{ matrix.arch }}
+        run: |
+          stage=package/Parasite-Eve-linux-${{ matrix.arch }}
+          mkdir -p "$stage/docs/images" "$stage/licenses" "$stage/mods"
+          cp build/parasite-eve-pc README.md CHANGELOG.md LICENSE.md THIRD_PARTY_NOTICES.md recomplauncher.json "$stage/"
+          mkdir -p "$stage/lang"
+          cp localization/lang-folder-readme.txt "$stage/lang/README.txt"
+          cp docs/CODE_ORGANIZATION.md docs/MODS.md "$stage/docs/"
+          cp mods/README.md "$stage/mods/"
+          cp -r mods/fonts "$stage/mods/"
+          cp docs/images/gameplay.png "$stage/docs/images/"
+          python3 - <<'PYLICENSE'
+          from pathlib import Path
+          import shutil
+          dest = Path('package/Parasite-Eve-linux-${{ matrix.arch }}/licenses')
+          for path in Path('third_party/psyz').rglob('*'):
+              if path.is_file() and path.name.lower().startswith(('license', 'copying', 'notice', 'copyright')) and '.git' not in path.parts:
+                  target = dest / path
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, target)
+          PYLICENSE
+          ldd build/parasite-eve-pc > "$stage/runtime-dependencies.txt"
+          git rev-parse HEAD > "$stage/source-commit.txt"
+          tar -czf Parasite-Eve-0.17.2-linux-${{ matrix.arch }}.tar.gz -C package Parasite-Eve-linux-${{ matrix.arch }}
+          sha256sum Parasite-Eve-0.17.2-linux-${{ matrix.arch }}.tar.gz > linux-${{ matrix.arch }}-sha256.txt
+          editor=package/Parasite-Eve-Save-Editor-0.17.2-linux-${{ matrix.arch }}
+          mkdir -p "$editor/licenses"
+          cp save-editor/target/release/pe-save-editor LICENSE.md "$editor/"
+          python3 - <<'PYEDITORLICENSE'
+          from pathlib import Path
+          import os, shutil
+          registry = Path(os.environ.get('CARGO_HOME', str(Path.home() / '.cargo'))) / 'registry/src'
+          dest = Path('package/Parasite-Eve-Save-Editor-0.17.2-linux-${{ matrix.arch }}/licenses')
+          for index in registry.iterdir():
+              for crate in index.iterdir():
+                  for path in crate.rglob('*'):
+                      if path.is_file() and path.name.lower().startswith(('license', 'copying', 'notice', 'copyright')):
+                          target = dest / crate.name / path.relative_to(crate)
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(path, target)
+          PYEDITORLICENSE
+          tar -czf Parasite-Eve-Save-Editor-0.17.2-linux-${{ matrix.arch }}.tar.gz -C package Parasite-Eve-Save-Editor-0.17.2-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-${{ matrix.arch }}-package
+          path: |
+            Parasite-Eve-0.17.2-linux-${{ matrix.arch }}.tar.gz
+            Parasite-Eve-Save-Editor-0.17.2-linux-${{ matrix.arch }}.tar.gz
+            linux-${{ matrix.arch }}-sha256.txt
+            build/linux-source-only.xml
+
+  android:
+    # Experimental ARM64 APK. Pushes and manual runs sign it with the release key from the
+    # repository secrets; pull requests from forks get no secrets and fall back to the debug key.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      APK: Parasite-Eve-0.17.2-android-arm64-experimental.apk
+      # SHA-256 of the release signing certificate. Every published APK must carry it,
+      # or players cannot install it over the previous version.
+      RELEASE_CERT_SHA256: 9527f56b75090b8588a94d81a1d02e157450bccf15091f22d25cda03f4fd305a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Fetch PsyZ and SDL
+        run: |
+          git submodule update --init third_party/psyz
+          git -C third_party/psyz submodule update --init external/SDL
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install the Android SDK platform and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" > /dev/null
+      - name: Build the APK
+        env:
+          PE_CI_MAVEN_MIRROR: '1'
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export PE_ANDROID_KEYSTORE="$RUNNER_TEMP/release.p12"
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$PE_ANDROID_KEYSTORE"
+          fi
+          ./android/gradlew -p android --no-daemon :app:assembleRelease
+          rm -f "$RUNNER_TEMP/release.p12"
+          cp android/app/build/outputs/apk/release/app-release.apk "$APK"
+      - name: Verify the APK
+        env:
+          SIGNED: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --print-certs "$APK" | tee apk-certs.txt
+          "$tools/aapt2" dump badging "$APK" | grep -E "^package|native-code"
+          "$tools/aapt2" dump badging "$APK" | grep -q "native-code: 'arm64-v8a'"
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libmain.so'
+          if [ "$SIGNED" = true ]; then
+            grep -q "certificate SHA-256 digest: $RELEASE_CERT_SHA256" apk-certs.txt
+          fi
+          sha256sum "$APK" > android-sha256.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-arm64-package
+          path: |
+            ${{ env.APK }}
+            android-sha256.txt
+
+  windows-source-only:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      PSYZ_HEADLESS: '1'
+      SDL_AUDIODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-gdb
+            mingw-w64-ucrt-x86_64-python
+      - name: Fetch PsyZ and SDL
+        run: |
+          git submodule update --init third_party/psyz
+          git -C third_party/psyz submodule update --init external/SDL
+      - name: Configure Windows and verify crash reporting
+        run: |
+          cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DPE_MODS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build --target test-crash-report --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^host-crash-report$'
+      - name: Check native polygon gradients on D3D12
+        env:
+          SDL_GPU_DRIVER: direct3d12
+        run: |
+          cmake --build build --target test-psyz-interpolation --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^original-gpu-native-(attributes|coverage)$'
+      - name: Build the native Windows game and test executables
+        run: |
+          cmake --build build --parallel 2
+      - name: Require a self-contained Windows executable
+        run: |
+          python3 tests/windows_imports.py build/parasite-eve-pc.exe build/windows-imports.txt
+      - name: Run source-only Windows runtime checks (no retail images)
+        run: |
+          ./build/parasite-eve-pc.exe --help
+          ctest --test-dir build --output-on-failure --no-tests=error --output-junit windows-source-only.xml -R '^(original-game-(actor-distance|akao-layout|math|gte|gte-pgxp-ownership|cd-media|animation|transforms|projection|hierarchy|input-rules|pools|nodes|queue|expression|contact|movement|movie-audio-lock-order|spu-(mix-headroom|pitch-modulation|noise|live-adsr|register-serialization|hardware-reference))|host-settings|vsync-display-selection|hd-mod-download-safety|original-game-save-safety|mod-settings-save-safety|pe-mod-frequency)$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R "^(text-render|host-mouse-input|mod-lang-many-letters|original-m273-landing-cycle|original-callback-allocation-failure|original-m273-effect-pointers|original-menu-call-abi|original-game-pulled-sprite|host-crash-report|mod-crash-save-tail|mod-preserve-save-tail|mod-save-records|mod-save-registration-bounds|mod-rebalance-(vanilla|saved-vanilla|scoped|poison)|mod-atb|mod-combine|mod-panacea-off|mod-pe-(vanilla|saved-vanilla|cost|actor)|mod-inventory|mod-inventory-menu)$"
+          ctest --test-dir build --output-on-failure --no-tests=error --output-junit mod-features.xml -R "^mod-(loot|debug-control|wayne-handin|junk-counter|armor-effect-display|catalog-rules|catalog-menu|requisition|smoke|fonts|skin-bounds|collection|model|present|stage|lang-pack|lang-bundle|lang-names|lang-font|lang-selection)$"
+      - name: Run save, phone, adapter and Android host regressions on Windows
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error --output-junit pr-integration-regressions.xml -R '^((host-card-(store-sweep|import|journal))|(mod-(charms|carryover|ex-reward-scope|skin-write|pe1-skins|preview-graphics|chrysler-save|phone|phone-cancel|phone-rewards|wardrobe-port|lang-port))|(host-(android_controller_defaults_host|controller_settings_chord_host|android_launcher_action_host|android_save_export_snapshot_host)))$'
+      - name: Require all integration regressions to execute
+        shell: pwsh
+        run: |
+          [xml]$report = Get-Content build/pr-integration-regressions.xml
+          if ($report.SelectNodes('//testcase').Count -ne 21 -or $report.SelectNodes('//testcase/skipped | //testcase/failure | //testcase/error').Count -ne 0) { throw 'Expected 19 integration regressions and both fixture setup cases without failures or skips' }
+      - name: Stress D3D12 descriptor batches without a visible window
+        env:
+          SDL_GPU_DRIVER: direct3d12
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^original-gpu-(native-(attributes|coverage)|descriptor-batches|frame-interpolation|untextured-interpolation|hd-(coverage|reference|extension)|resource-(upload|readback|reset|resize|swapchain-resize))$'
+          ctest --test-dir build --no-tests=error -V -R '^original-gpu-resource-pacing$'
+      - name: Require all selected source-only cases to execute
+        shell: pwsh
+        run: |
+          [xml]$report = Get-Content build/windows-source-only.xml
+          $cases = $report.SelectNodes('//testcase')
+          $incomplete = $report.SelectNodes('//testcase/skipped | //testcase/failure | //testcase/error')
+          if ($cases.Count -ne 30 -or $incomplete.Count -ne 0) { throw 'Expected 30 executed source-only cases without failures or skips' }
+          [xml]$features = Get-Content build/mod-features.xml
+          if ($features.SelectNodes('//testcase').Count -ne 20 -or $features.SelectNodes('//testcase/skipped | //testcase/failure | //testcase/error').Count -ne 0) { throw 'Expected all 20 mod feature regressions without failures or skips' }
+      - name: Build and test Windows save editor
+        shell: pwsh
+        env:
+          PE_MOD_SAVE_ORACLE: ${{ github.workspace }}/build/mods/test-editor-mod-save.exe
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo test --manifest-path save-editor/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Save editor regressions failed' }
+          cargo build --manifest-path save-editor/Cargo.toml --locked --release
+          if ($LASTEXITCODE -ne 0) { throw 'Save editor build failed' }
+      - name: Require a self-contained Windows save editor
+        run: python3 tests/windows_imports.py save-editor/target/release/pe-save-editor.exe build/windows-editor-imports.txt
+      - name: Package Windows game and save editor
+        shell: pwsh
+        run: |
+          $game = 'package/Parasite-Eve-0.17.2-windows-x86_64'
+          $editor = 'package/Parasite-Eve-Save-Editor-0.17.2-windows-x86_64'
+          New-Item -ItemType Directory -Force "$game/docs/images", "$game/mods", "$game/licenses", $editor | Out-Null
+          Copy-Item build/parasite-eve-pc.exe, README.md, CHANGELOG.md, LICENSE.md, THIRD_PARTY_NOTICES.md, recomplauncher.json $game
+          New-Item -ItemType Directory -Force "$game/lang" | Out-Null
+          Copy-Item localization/lang-folder-readme.txt "$game/lang/README.txt"
+          Copy-Item docs/images/gameplay.png "$game/docs/images/"
+          Copy-Item docs/CODE_ORGANIZATION.md, docs/MODS.md "$game/docs/"
+          Copy-Item mods/README.md "$game/mods/"
+          Copy-Item -Recurse mods/fonts "$game/mods/"
+          Get-ChildItem third_party/psyz -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|COPYRIGHT)' -and $_.FullName -notmatch '[\\/]\.git[\\/]' } | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath((Get-Location).Path, $_.FullName)
+            $target = Join-Path "$game/licenses" $relative
+            New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+            Copy-Item $_.FullName $target
+          }
+          git rev-parse HEAD | Set-Content "$game/source-commit.txt"
+          Copy-Item save-editor/target/release/pe-save-editor.exe, LICENSE.md $editor
+          $registry = Join-Path $env:USERPROFILE '.cargo/registry/src'
+          Get-ChildItem $registry -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|COPYRIGHT)' } | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($registry, $_.FullName)
+            $target = Join-Path "$editor/licenses" $relative
+            New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+            Copy-Item $_.FullName $target
+          }
+          'Open pe-save-editor.exe to edit a backup of your save. Optional: select your North American disc image for item data. The game must be closed while replacing saves.' | Set-Content "$editor/Read me.txt"
+          Compress-Archive -Path $game -DestinationPath Parasite-Eve-0.17.2-windows-x86_64-experimental.zip
+          Compress-Archive -Path $editor -DestinationPath Parasite-Eve-Save-Editor-0.17.2-windows-x86_64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-release-packages
+          path: |
+            Parasite-Eve-0.17.2-windows-x86_64-experimental.zip
+            Parasite-Eve-Save-Editor-0.17.2-windows-x86_64.zip
+      - name: Diagnose native Windows crash handler failures
+        if: failure()
+        run: |
+          mkdir -p build/crash-diagnostics
+          gdb --batch -q -ex 'set pagination off' -ex 'handle SIGSEGV nostop noprint pass' -ex 'run --child segv' -ex 'thread apply all bt 30' -ex 'info registers' --args ./build/test-crash-report.exe > build/crash-diagnostics/debugger.log 2>&1 || true
+          cat build/crash-diagnostics/debugger.log
+      - name: Capture settings thread stacks after a runtime failure
+        if: failure()
+        run: |
+          export PE_TEST_GDB="$(cygpath -w "$(command -v gdb)")"
+          python - <<'PY'
+          from pathlib import Path
+          import json, os, subprocess, time
+          executable = Path('build/test-host-settings.exe').resolve()
+          if not executable.exists():
+              raise SystemExit(0)
+          out = Path('build/settings-diagnostics')
+          out.mkdir(exist_ok=True)
+          with (out / 'run.log').open('w') as log:
+              process = subprocess.Popen([str(executable), str((out / 'evidence').resolve())], stdout=log, stderr=subprocess.STDOUT)
+              try:
+                  deadline = time.monotonic() + 8
+                  while process.poll() is None and time.monotonic() < deadline:
+                      time.sleep(0.2)
+                  if process.poll() is None:
+                      with (out / 'threads.log').open('w') as trace:
+                          subprocess.run([os.environ['PE_TEST_GDB'], '--batch', '-q', str(executable), '-p', str(process.pid), '-ex', 'set pagination off', '-ex', 'set print frame-arguments none', '-ex', 'thread apply all bt 20', '-ex', 'thread 1', '-ex', 'frame apply all -c info locals', '-ex', 'detach'], stdout=trace, stderr=subprocess.STDOUT, timeout=20, check=True)
+              finally:
+                  if process.poll() is None:
+                      process.kill()
+                  process.wait(timeout=5)
+                  (out / 'process.json').write_text(json.dumps({'pid': process.pid, 'exit': process.returncode, 'scope': 'Synthetic settings diagnostics only; does not override the failed CTest result.'}, indent=2))
+          PY
+      - name: Preserve native polygon mismatch pixels
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-native-attribute-pixels
+          path: |
+            third_party/psyz/psyz/tests/expected/ps1-attributes-*.actual.png
+            third_party/psyz/psyz/tests/expected/ps1-attributes-*.actual.bin
+          if-no-files-found: ignore
+      - name: Preserve source-only diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-source-only-evidence
+          path: |
+            build/windows-source-only.xml
+            build/test-crash-report.exe
+            build/crash-diagnostics
+            build/pe-crash-test-*/logs
+            build/Testing/Temporary/LastTest.log
+            build/settings-diagnostics/*.log
+            build/settings-diagnostics/process.json
+
+  windows-package-startup:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: windows-latest
+    # Download and startup of the game and Save Editor, then up to 3 minutes for the Translator window.
+    timeout-minutes: 15
+    # GitHub draft visibility requires push access. This job has no checkout.
+    permissions:
+      contents: write
+    steps:
+      - name: Check downloaded release package startup (no retail images)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'Parasite-Eve-*-windows-x86_64-experimental.zip' --dir package-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $archives = @(Get-ChildItem package-smoke -Filter '*.zip')
+          if ($archives.Count -ne 1) { throw 'Expected one Windows archive' }
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          $matchingReleases = @($releases | Where-Object tag_name -EQ $env:RELEASE_TAG)
+          if ($matchingReleases.Count -ne 1) { throw 'Expected one matching release or draft' }
+          $release = $matchingReleases[0]
+          if ($LASTEXITCODE -ne 0) { throw 'Release metadata request failed' }
+          $asset = @($release.assets | Where-Object name -EQ $archives[0].Name)
+          if ($asset.Count -ne 1) { throw 'Release asset metadata missing' }
+          $digest = (Get-FileHash $archives[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset[0].digest -ne "sha256:$digest") { throw 'Downloaded archive digest mismatch' }
+          Expand-Archive $archives[0].FullName package-smoke/unpacked
+          # The downloaded program runs with no token or runner secrets in its environment.
+          foreach ($name in 'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+          $executables = @(Get-ChildItem package-smoke/unpacked -Recurse -Filter parasite-eve-pc.exe)
+          if ($executables.Count -ne 1) { throw 'Expected one game executable' }
+          $help = & $executables[0].FullName --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch 'Usage:' -or $help -notmatch '--disc2') { throw 'Packaged Windows executable failed startup smoke' }
+          $help | Set-Content package-smoke/help.txt
+          @{ scope = 'Windows package startup only; no retail gameplay/GPU/audio validation'; asset = $archives[0].Name; archive_sha256 = $digest; executable_sha256 = (Get-FileHash $executables[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() } | ConvertTo-Json | Set-Content package-smoke/verification.json
+      - name: Check downloaded save editor startup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'Parasite-Eve-Save-Editor-*-windows-x86_64.zip' --dir editor-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Editor download failed' }
+          $archives = @(Get-ChildItem editor-smoke -Filter '*.zip')
+          if ($archives.Count -ne 1) { throw 'Expected one editor archive' }
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Editor release metadata request failed' }
+          $release = @($releases | Where-Object tag_name -EQ $env:RELEASE_TAG)
+          if ($release.Count -ne 1) { throw 'Expected one editor release' }
+          $asset = @($release[0].assets | Where-Object name -EQ $archives[0].Name)
+          $digest = (Get-FileHash $archives[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.Count -ne 1 -or $asset[0].digest -ne "sha256:$digest") { throw 'Editor archive digest mismatch' }
+          Expand-Archive $archives[0].FullName editor-smoke/unpacked
+          # The downloaded program runs with no token or runner secrets in its environment.
+          foreach ($name in 'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+          $executables = @(Get-ChildItem editor-smoke/unpacked -Recurse -Filter pe-save-editor.exe)
+          if ($executables.Count -ne 1) { throw 'Expected one editor executable' }
+          $help = & $executables[0].FullName --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch 'Usage:' -or $help -notmatch 'inspect') { throw 'Editor CLI startup failed' }
+          $help | Set-Content editor-smoke/help.txt
+          @{ scope = 'Windows editor CLI startup only; GUI and editing unverified'; archive_sha256 = $digest; executable_sha256 = (Get-FileHash $executables[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() } | ConvertTo-Json | Set-Content editor-smoke/verification.json
+      - name: Check downloaded Translator startup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          # The Translator is uploaded to the release by hand from the Translator workflow's
+          # artifacts. A release without it (e.g. one published before the Translator existed)
+          # skips this check with a notice instead of failing the whole startup job.
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Translator release metadata request failed' }
+          $release = @($releases | Where-Object tag_name -EQ $env:RELEASE_TAG)
+          if ($release.Count -ne 1) { throw 'Expected one Translator release' }
+          $candidates = @($release[0].assets | Where-Object name -Like 'Parasite-Eve-Translator-*-windows-x86_64.exe')
+          if ($candidates.Count -eq 0) {
+            Write-Output "::notice title=Translator startup skipped::Release $env:RELEASE_TAG has no Parasite-Eve-Translator-*-windows-x86_64.exe asset"
+            exit 0
+          }
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'Parasite-Eve-Translator-*-windows-x86_64.exe' --dir translator-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Translator download failed' }
+          $programs = @(Get-ChildItem translator-smoke -Filter '*.exe')
+          if ($programs.Count -ne 1) { throw 'Expected one Translator program' }
+          $asset = @($release[0].assets | Where-Object name -EQ $programs[0].Name)
+          $digest = (Get-FileHash $programs[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.Count -ne 1 -or $asset[0].digest -ne "sha256:$digest") { throw 'Translator program digest mismatch' }
+          # The window opens a new French translation, a line is typed into the first box and saved,
+          # and the program writes what it did to report.json and quits. No English pack or disc here.
+          # The downloaded program runs with no token or runner secrets in its environment.
+          foreach ($name in 'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+          $work = (Resolve-Path translator-smoke).Path
+          $arguments = "`"$work\French.pelang`" --new fr French --select dlg/M001/004 --type `"A test line.`" --settings `"$work\settings.json`" --report `"$work\report.json`""
+          $run = Start-Process -FilePath $programs[0].FullName -ArgumentList $arguments -PassThru
+          $null = $run.Handle
+          if (-not $run.WaitForExit(180000)) { $run.Kill($true); throw 'Translator did not finish within 3 minutes' }
+          if (-not (Test-Path "$work\report.json")) { throw "Translator wrote no report (exit $($run.ExitCode))" }
+          $report = Get-Content "$work\report.json" -Raw | ConvertFrom-Json
+          if ($run.ExitCode -ne 0 -or -not $report.ok -or -not $report.frozen -or $report.row -ne 'dlg/M001/004' -or $report.row_state -ne 'ok' -or $report.in_pack -ne 1) { throw "Translator startup failed: $($report | ConvertTo-Json -Compress)" }
+          @{ scope = 'Windows Translator startup only: a new translation, one line typed and saved through the window'; program_sha256 = $digest; saved_sha256 = $report.file_sha256; seconds = $report.seconds } | ConvertTo-Json | Set-Content translator-smoke/verification.json
+      - name: Preserve exact package startup evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-package-startup-evidence
+          path: |
+            package-smoke/help.txt
+            package-smoke/verification.json
+            editor-smoke/help.txt
+            editor-smoke/verification.json
+            translator-smoke/report.json
+            translator-smoke/verification.json
