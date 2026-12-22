@@ -1,0 +1,562 @@
+diff --git a/psyz/src/platform/duck_models.h b/psyz/src/platform/duck_models.h
+index baf9244..baf3816 100644
+--- a/psyz/src/platform/duck_models.h
++++ b/psyz/src/platform/duck_models.h
+@@ -26,12 +26,50 @@ static DuckImage duck_images[DUCK_MAX_MATCHES];
+ static unsigned short duck_words[1024*512];
+ static unsigned char duck_known[1024*512];
+ static unsigned long long duck_generation=1,duck_resolved_generation[DUCK_MAX_PAGES];
+-static int duck_enabled,duck_index_attempted,duck_bank=-1,duck_ever_submitted;
+-static char duck_root[1024]="/mnt/usb0/parasite-eve-data/mods/characters/duck-models";
++static int duck_enabled,duck_index_attempted,duck_bank=-1,duck_ever_submitted,duck_auto_pages,duck_auto_cursor;
++static char duck_root[1024]="mods/hd_textures";
+ static unsigned duck_match_log_budget=16,duck_hit_log_budget=24,duck_failure_log_budget=8,duck_submitted_polygons;
+ static int duck_image_failure;
+ static unsigned char duck_failed_entries[(DUCK_MAX_ENTRIES+7)/8];
+ static unsigned duck_state_reserved_cells;
++static unsigned duck_page_ver[32];
++static unsigned duck_clut_row_ver[512];
++static unsigned char duck_page_has_upload[32];
++typedef struct {
++    unsigned short page, clut;
++    unsigned page_ver, clut_ver;
++    unsigned valid;
++} DuckMissEntry;
++#define DUCK_MISS_SLOTS 1024u
++static DuckMissEntry duck_miss_cache[DUCK_MISS_SLOTS];
++#define DUCK_PAL_BUCKETS 512u
++static int duck_pal_head[DUCK_PAL_BUCKETS];
++static int *duck_pal_next;
++static unsigned long long DuckU64(const unsigned char *p);
++static unsigned duck_pal_hi_present[2][256];
++static int duck_pal_hi_built;
++static void DuckBuildPalIndex(void){
++    duck_pal_hi_built=0;
++    SDL_free(duck_pal_next);duck_pal_next=NULL;
++    for(unsigned i=0;i<DUCK_PAL_BUCKETS;i++)duck_pal_head[i]=-1;
++    if(!duck_index||!duck_count)return;
++    duck_pal_next=SDL_malloc((size_t)duck_count*sizeof(int));
++    if(!duck_pal_next)return;
++    for(unsigned i=0;i<duck_count;i++){
++        const unsigned char *e=duck_index+16+(size_t)i*DUCK_RECORD_BYTES;
++        unsigned long long h=DuckU64(e+18);
++        unsigned b=(unsigned)((h^(h>>32)^((unsigned)e[0]<<4)^e[1])&(DUCK_PAL_BUCKETS-1u));
++        duck_pal_next[i]=duck_pal_head[b];
++        duck_pal_head[b]=(int)i;
++    }
++    memset(duck_pal_hi_present,0,sizeof duck_pal_hi_present);
++    for(unsigned i=0;i<duck_count;i++){
++        const unsigned char *e=duck_index+16+(size_t)i*DUCK_RECORD_BYTES;
++        if(e[0]<=1)duck_pal_hi_present[e[0]][e[1]]=1;
++    }
++    duck_pal_hi_built=1;
++}
++static inline void DuckClearMissCache(void){memset(duck_miss_cache,0,sizeof duck_miss_cache);}
+ /* Readonly compatibility generation: explicit successful reload/root changes
+  * invalidate prior checkpoints before any new pixels can be reused. */
+ static uint32_t duck_pack_epoch=1;
+@@ -42,7 +80,20 @@ static unsigned long long DuckU64(const unsigned char *p){unsigned long long v=0
+ static int DuckOverlap(int x,int y,int w,int h,int a,int b,int c,int d){return x<a+c&&a<x+w&&y<b+d&&b<y+h;}
+ static void DuckDirty(SDL_Rect r){
+     if(r.x<0||r.y<0||r.w<=0||r.h<=0||r.x+r.w>1024||r.y+r.h>512)return;
+-    for(int y=0;y<r.h;y++)memset(duck_known+(r.y+y)*1024+r.x,0,(size_t)r.w);
++    int any_known=0;
++    for(int y=0;y<r.h;y++){
++        unsigned char *row=duck_known+(r.y+y)*1024+r.x;
++        if(!any_known){
++            for(int x=0;x<r.w;x++)if(row[x]){any_known=1;break;}
++        }
++        memset(row,0,(size_t)r.w);
++    }
++    if(!any_known)return;
++    /* Bump per-page and per-CLUT-row versions only when previously uploaded texels were cleared. */
++    int p0=r.x>>6,p1=(r.x+r.w-1)>>6;
++    if(r.y<256){for(int p=p0;p<=p1;p++)if(p>=0&&p<16)++duck_page_ver[p];}
++    if(r.y+r.h>256){for(int p=p0;p<=p1;p++)if(p>=0&&p<16)++duck_page_ver[16+p];}
++    for(int y=r.y;y<r.y+r.h;y++)++duck_clut_row_ver[y];
+     /* Generation only changes if a registered page/palette was affected. */
+     for(unsigned i=0;i<duck_pages_count;i++){
+         unsigned p=duck_pages[i].page,c=duck_pages[i].clut,mode=(p>>7)&3;
+@@ -54,13 +105,17 @@ static void DuckDirty(SDL_Rect r){
+ static void DuckUpload(SDL_Rect r,const unsigned short *words){
+     if(r.x<0||r.y<0||r.w<=0||r.h<=0||r.x+r.w>1024||r.y+r.h>512)return;
+     for(int y=0;y<r.h;y++){size_t o=(size_t)(r.y+y)*1024+r.x;memcpy(duck_words+o,words+(size_t)y*r.w,(size_t)r.w*2);memset(duck_known+o,1,(size_t)r.w);}
++    int p0=r.x>>6,p1=(r.x+r.w-1)>>6;
++    if(r.y<256){for(int p=p0;p<=p1;p++)if(p>=0&&p<16){++duck_page_ver[p];duck_page_has_upload[p]=1;}}
++    if(r.y+r.h>256){for(int p=p0;p<=p1;p++)if(p>=0&&p<16){++duck_page_ver[16+p];duck_page_has_upload[16+p]=1;}}
++    for(int y=r.y;y<r.y+r.h;y++)++duck_clut_row_ver[y];
+ }
+ static void DuckAtlasReset(void){
+ #if PE_NATIVE_STATE_CPU_COMPONENTS
+     for(unsigned i=0;i<duck_image_count;i++){SDL_free(duck_images[i].state_pixels);duck_images[i].state_pixels=NULL;}
+ #endif
+     duck_state_reserved_cells=0;duck_image_count=0;duck_upload_bytes=0;duck_image_failure=0;memset(duck_failed_entries,0,sizeof duck_failed_entries);duck_arena_base=duck_arena_cursor_x=duck_arena_cursor_y=duck_arena_row_height=0;memset(duck_resolved_generation,0,sizeof duck_resolved_generation);}
+-static void DuckQuit(void){SDL_free(duck_index);duck_index=NULL;duck_count=0;duck_index_attempted=0;DuckAtlasReset();memset(duck_known,0,sizeof duck_known);duck_pages_count=0;}
++static void DuckQuit(void){SDL_free(duck_index);duck_index=NULL;SDL_free(duck_pal_next);duck_pal_next=NULL;duck_count=0;duck_index_attempted=0;DuckAtlasReset();DuckClearMissCache();memset(duck_known,0,sizeof duck_known);memset(duck_page_has_upload,0,sizeof duck_page_has_upload);duck_pages_count=0;}
+ int Psyz_GpuSetHdModels(int enabled,const char *root){
+     if(root && root[0] && SDL_strcmp(root,duck_root)){
+         if(SDL_strlen(root)>=sizeof duck_root)return -1;
+@@ -135,7 +190,33 @@ static int DuckReadIndex(const char *root,unsigned char **output,unsigned *outpu
+ 
+  *output=b;*outputCount=count;SDL_Log("[HD models] index-staged entries=%u bytes=%zu pixels-rendered=0",count,n);return 1;
+ }
+-static int DuckLoadIndex(void){if(duck_index_attempted)return duck_index!=NULL;duck_index_attempted=1;return DuckReadIndex(duck_root,&duck_index,&duck_count);}
++static void DuckAutoInit(void){
++    if(duck_index_attempted||duck_enabled)return;
++    const char *base=SDL_GetBasePath();
++    const char *candidates[4]={"mods/hd_textures","tim_hd",NULL,NULL};
++    char full[2][1024];
++    int n=2;
++    if(base&&base[0]){
++        if(SDL_snprintf(full[0],sizeof full[0],"%smods/hd_textures",base)<(int)sizeof full[0])candidates[n++]=full[0];
++        if(SDL_snprintf(full[1],sizeof full[1],"%stim_hd",base)<(int)sizeof full[1])candidates[n++]=full[1];
++    }
++    for(int i=n-1;i>=0;i--){
++        if(!candidates[i])continue;
++        char probe[1200];
++        if(SDL_snprintf(probe,sizeof probe,"%s/model-index.bin",candidates[i])>=(int)sizeof probe)continue;
++        SDL_IOStream *io=SDL_IOFromFile(probe,"rb");
++        if(io){
++            SDL_CloseIO(io);
++            SDL_strlcpy(duck_root,candidates[i],sizeof duck_root);
++            duck_enabled=1;
++            duck_auto_pages=1;
++            SDL_Log("[HD textures] auto-enabled root=%s (CLUT+XXH3 exact matching)",duck_root);
++            return;
++        }
++    }
++    duck_index_attempted=1;
++}
++static int DuckLoadIndex(void){if(duck_index_attempted)return duck_index!=NULL;duck_index_attempted=1;int ok=DuckReadIndex(duck_root,&duck_index,&duck_count);if(ok){DuckBuildPalIndex();DuckClearMissCache();}return ok;}
+ int Psyz_GpuReloadHdModels(const char *root){
+     if(!root||!root[0]||SDL_strlen(root)>=sizeof duck_root||duck_pack_epoch==UINT32_MAX||!device||gpu_failed||UseSoftwareBackend())return -1;
+     unsigned char *candidate=NULL;unsigned count=0;
+@@ -146,7 +227,7 @@ int Psyz_GpuReloadHdModels(const char *root){
+     if(Psyz_GpuExeque()<0||gpu_failed||n_vertices||n_indices||!SubmitCmdAndWait()||!SDL_WaitForGPUIdle(device)){SDL_free(candidate);SDL_Log("[HD models] reload-rejected stage=gpu-retirement old-pack-retained=1 epoch=%u",duck_pack_epoch);return -1;}
+     unsigned reserved=duck_state_reserved_cells;
+     DuckAtlasReset();duck_state_reserved_cells=reserved;
+-    SDL_free(duck_index);duck_index=candidate;duck_count=count;duck_index_attempted=1;
++    SDL_free(duck_index);duck_index=candidate;duck_count=count;duck_index_attempted=1;DuckBuildPalIndex();DuckClearMissCache();
+     SDL_strlcpy(duck_root,root,sizeof duck_root);++duck_pack_epoch;duck_submitted_polygons=0;
+     duck_match_log_budget=16;duck_hit_log_budget=24;duck_failure_log_budget=8;
+     SDL_Log("[HD models] reload-committed root=%s entries=%u epoch=%u old-atlas-cells-retained=%u pixels-rendered=0 preference-changed=0",duck_root,duck_count,duck_pack_epoch,reserved);
+@@ -194,13 +275,13 @@ static SDL_Surface *DuckLoadPngForward(const char *path){
+     if(!image)SDL_Log("[HD models] png-rejected stage=decode file=%s bytes=%zu error=%s",path,bytes,SDL_GetError());
+     SDL_free(data);return image;
+ }
+-static DuckImage *DuckLoadImage(unsigned entry){
++static DuckImage *DuckLoadImage(unsigned entry,unsigned page,unsigned clut){
+     for(unsigned i=0;i<duck_image_count;i++)if(duck_images[i].entry==entry)return &duck_images[i];
+     if(duck_image_count>=DUCK_MAX_MATCHES || !device || gpu_failed)return NULL;
+     const unsigned char *e=duck_index+16+(size_t)entry*DUCK_RECORD_BYTES;char path[1400];
+     if(SDL_snprintf(path,sizeof path,"%s/%s",duck_root,e+26)>=(int)sizeof path)return NULL;
+     SDL_Surface *source=DuckLoadPngForward(path);if(!source)return NULL;
+-    unsigned w=(unsigned)source->w,h=(unsigned)source->h,rw=DuckU16(e+6),rh=DuckU16(e+8);
++    unsigned w=(unsigned)source->w,h=(unsigned)source->h,rx=DuckU16(e+2),ry=DuckU16(e+4),rw=DuckU16(e+6),rh=DuckU16(e+8);
+     if(w<rw||h<rh||w>2048||h>2048||w%rw||h%rh||w/rw!=h/rh||w/rw>8){SDL_DestroySurface(source);return NULL;}
+     SDL_Surface *rgba=SDL_ConvertSurface(source,SDL_PIXELFORMAT_RGBA32);SDL_DestroySurface(source);if(!rgba)return NULL;
+     unsigned aw=w+4,ah=h+4;
+@@ -212,13 +293,56 @@ static DuckImage *DuckLoadImage(unsigned entry){
+     /* Allocation is equivalent to the existing field-atlas allocation. */
+     if(!sprite_atlas_texture){SDL_GPUTextureCreateInfo ti={.type=SDL_GPU_TEXTURETYPE_2D,.format=SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,.usage=SDL_GPU_TEXTUREUSAGE_SAMPLER,.width=HD_ATLAS_WIDTH,.height=HD_ATLAS_HEIGHT,.layer_count_or_depth=1,.num_levels=1};sprite_atlas_texture=SDL_CreateGPUTexture(device,&ti);}
+     if(!sprite_atlas_sampler){SDL_GPUSamplerCreateInfo si={.min_filter=SDL_GPU_FILTER_LINEAR,.mag_filter=SDL_GPU_FILTER_LINEAR,.mipmap_mode=SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,.address_mode_u=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,.address_mode_v=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,.address_mode_w=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE};sprite_atlas_sampler=SDL_CreateGPUSampler(device,&si);}
+-    SDL_GPUTransferBufferCreateInfo bi={.usage=SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,.size=(Uint32)bytes};
++    /* Material plane in [0, bytes), native RGB555 reference plane in [bytes, 2*bytes)
++     * so mode-1 (sprites & rects) and mode-5 (polygons) both share the same atlas slot. */
++    SDL_GPUTransferBufferCreateInfo bi={.usage=SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,.size=(Uint32)(bytes*2u)};
+     SDL_GPUTransferBuffer *upload=sprite_atlas_texture&&sprite_atlas_sampler?SDL_CreateGPUTransferBuffer(device,&bi):NULL;
+     unsigned char *mapped=upload?SDL_MapGPUTransferBuffer(device,upload,false):NULL;
+     if(!mapped){if(upload)SDL_ReleaseGPUTransferBuffer(device,upload);SDL_DestroySurface(rgba);return NULL;}
+     for(unsigned y=0;y<ah;y++)for(unsigned x=0;x<aw;x++){
+-        unsigned sx=x<2?0:x-2>=w?w-1:x-2,sy=y<2?0:y-2>=h?h-1:y-2;
+-        memcpy(mapped+((size_t)y*aw+x)*4,(unsigned char *)rgba->pixels+(size_t)sy*rgba->pitch+sx*4,4);
++        unsigned px=x<2?0:x-2>=w?w-1:x-2,py=y<2?0:y-2>=h?h-1:y-2;
++        memcpy(mapped+((size_t)y*aw+x)*4,(unsigned char *)rgba->pixels+(size_t)py*rgba->pitch+px*4,4);
++    }
++    unsigned char *ref=mapped+bytes;
++    unsigned mode=(page>>7)&3u,factor=mode?2u:4u,mask=mode?255u:15u,bits=mode?8u:4u;
++    unsigned vpx=(page&15u)*64u,vpy=((page>>4)&1u)*256u,vcx=(clut&63u)*16u,vcy=(clut>>6)&511u;
++    unsigned scale_x=w/rw,scale_y=h/rh;
++    static const unsigned char k5to8[32]={0,8,16,25,33,41,49,58,66,74,82,90,99,107,115,123,132,140,148,156,165,173,181,189,197,206,214,222,230,239,247,255};
++    unsigned char pal_rgba[256*4];
++    unsigned pal_n=mode?256u:16u;
++    const unsigned short *clut_row=duck_words+(size_t)vcy*1024u+vcx;
++    for(unsigned i=0;i<pal_n;i++){
++        unsigned c16=clut_row[i];
++        pal_rgba[i*4+0]=k5to8[c16&0x1fu];
++        pal_rgba[i*4+1]=k5to8[(c16>>5)&0x1fu];
++        pal_rgba[i*4+2]=k5to8[(c16>>10)&0x1fu];
++        pal_rgba[i*4+3]=255;
++    }
++    unsigned char *native_row=SDL_malloc((size_t)aw*4u);
++    if(native_row){
++        unsigned last_ty=~0u;
++        unsigned ty=0,yrep=0;
++        for(unsigned y=0;y<ah;y++){
++            unsigned py=y<2?0:y-2>=h?h-1:y-2;
++            if(py==0){ty=0;yrep=0;}
++            else if(y>2&&y-2<h){if(++yrep==scale_y){yrep=0;if(ty+1<rh)++ty;}}
++            else ty=rh-1;
++            if(ty!=last_ty){
++                last_ty=ty;
++                const unsigned short *vrow=duck_words+(size_t)(vpy+ry+ty)*1024u+vpx;
++                unsigned tx=0,xrep=0;
++                for(unsigned x=0;x<aw;x++){
++                    if(x<2){tx=0;xrep=0;}
++                    else if(x-2<w){if(x>2&&++xrep==scale_x){xrep=0;if(tx+1<rw)++tx;}}
++                    else tx=rw-1;
++                    unsigned word=vrow[(rx+tx)/factor];
++                    unsigned idx=(word>>(((rx+tx)%factor)*bits))&mask;
++                    memcpy(native_row+x*4u,pal_rgba+idx*4u,4);
++                }
++            }
++            memcpy(ref+(size_t)y*aw*4u,native_row,(size_t)aw*4u);
++        }
++        SDL_free(native_row);
+     }
+ #if PE_NATIVE_STATE_CPU_COMPONENTS
+     unsigned char *state_pixels=SDL_malloc(bytes);
+@@ -235,9 +359,12 @@ static DuckImage *DuckLoadImage(unsigned entry){
+ #endif
+         SDL_ReleaseGPUTransferBuffer(device,upload);return NULL;}
+     unsigned ax=sx,ay=(start/HD_ATLAS_COLUMNS)*68+sy;
+-    SDL_GPUTextureTransferInfo from={.transfer_buffer=upload,.pixels_per_row=aw,.rows_per_layer=ah};
+-    SDL_GPUTextureRegion to={.texture=sprite_atlas_texture,.x=ax,.y=ay,.w=aw,.h=ah,.d=1};
+-    SDL_UploadToGPUTexture(copy,&from,&to,false);SDL_EndGPUCopyPass(copy);SDL_ReleaseGPUTransferBuffer(device,upload);
++    for(unsigned plane=0;plane<2;plane++){
++        SDL_GPUTextureTransferInfo from={.transfer_buffer=upload,.offset=plane*(Uint32)bytes,.pixels_per_row=aw,.rows_per_layer=ah};
++        SDL_GPUTextureRegion to={.texture=sprite_atlas_texture,.x=ax,.y=ay+plane*(HD_ATLAS_HEIGHT/2u),.w=aw,.h=ah,.d=1};
++        SDL_UploadToGPUTexture(copy,&from,&to,false);
++    }
++    SDL_EndGPUCopyPass(copy);SDL_ReleaseGPUTransferBuffer(device,upload);
+     if(!duck_image_count){duck_state_reserved_cells+=start+cells-sprite_atlas_cells;sprite_atlas_cells=start+cells;duck_arena_base=start;}
+     duck_arena_cursor_x=sx+aw;duck_arena_cursor_y=sy;duck_arena_row_height=ah>rowh?ah:rowh;duck_upload_bytes+=(unsigned)bytes;
+     DuckImage *image=&duck_images[duck_image_count++];*image=(DuckImage){entry,(float)(ax+2),(float)(ay+2),(float)w,(float)h};
+@@ -258,46 +385,109 @@ static void DuckResolve(unsigned slot){
+     duck_match_counts[slot]=0;duck_resolved_generation[slot]=duck_generation;
+     if(!DuckLoadIndex())return;
+     unsigned p=duck_pages[slot].page,c=duck_pages[slot].clut,mode=(p>>7)&3,factor=mode?2:4;
++    if(mode>1)return;
+     int px=(p&15)*64,py=((p>>4)&1)*256,cx=(c&63)*16,cy=c>>6;
+-    unsigned long long palettes[256];unsigned char palette_state[256]={0};unsigned examined=0;
+-    for(unsigned i=0;i<duck_count;i++){
+-        const unsigned char *e=duck_index+16+(size_t)i*DUCK_RECORD_BYTES;if(e[0]!=mode)continue;
+-        unsigned hi=e[1];if(!palette_state[hi])palette_state[hi]=DuckHashRect(cx,cy,(int)hi+1,1,&palettes[hi])?1:2;
+-        if(palette_state[hi]!=1||palettes[hi]!=DuckU64(e+18))continue;
+-        if(++examined>1024)break;
+-        unsigned long long hash;int x=DuckU16(e+2),y=DuckU16(e+4),w=DuckU16(e+6),h=DuckU16(e+8);
+-        if(!DuckHashRect(px+x/(int)factor,py+y,w/(int)factor,h,&hash)||hash!=DuckU64(e+10)||!DuckPaletteCoverage(px,py,x,y,w,h,mode,hi))continue;
+-        if(duck_match_counts[slot]==DUCK_MAX_MATCHES)break;
+-        duck_match_entries[slot][duck_match_counts[slot]++]=i;
++    unsigned examined=0;
++    if(duck_pal_next){
++        /* O(1) bucket lookup per distinct `hi` palette size present in index. */
++        for(unsigned hi=0;hi<(mode?256u:16u);hi++){
++            if(!duck_pal_hi_present[mode][hi])continue;
++            unsigned long long ph=0;
++            if(!DuckHashRect(cx,cy,(int)hi+1,1,&ph))continue;
++            unsigned b=(unsigned)((ph^(ph>>32)^(mode<<4)^hi)&(DUCK_PAL_BUCKETS-1u));
++            for(int idx=duck_pal_head[b];idx>=0;idx=duck_pal_next[idx]){
++                const unsigned char *e=duck_index+16+(size_t)idx*DUCK_RECORD_BYTES;
++                if(e[0]!=mode||e[1]!=hi||DuckU64(e+18)!=ph)continue;
++                if(++examined>1024)break;
++                unsigned long long hash;int x=DuckU16(e+2),y=DuckU16(e+4),w=DuckU16(e+6),h=DuckU16(e+8);
++                if(!DuckHashRect(px+x/(int)factor,py+y,w/(int)factor,h,&hash)||hash!=DuckU64(e+10)||!DuckPaletteCoverage(px,py,x,y,w,h,mode,hi))continue;
++                if(duck_match_counts[slot]==DUCK_MAX_MATCHES)break;
++                duck_match_entries[slot][duck_match_counts[slot]++]=(unsigned)idx;
++            }
++        }
++    }else{
++        unsigned long long palettes[256];unsigned char palette_state[256]={0};
++        for(unsigned i=0;i<duck_count;i++){
++            const unsigned char *e=duck_index+16+(size_t)i*DUCK_RECORD_BYTES;if(e[0]!=mode)continue;
++            unsigned hi=e[1];if(!palette_state[hi])palette_state[hi]=DuckHashRect(cx,cy,(int)hi+1,1,&palettes[hi])?1:2;
++            if(palette_state[hi]!=1||palettes[hi]!=DuckU64(e+18))continue;
++            if(++examined>1024)break;
++            unsigned long long hash;int x=DuckU16(e+2),y=DuckU16(e+4),w=DuckU16(e+6),h=DuckU16(e+8);
++            if(!DuckHashRect(px+x/(int)factor,py+y,w/(int)factor,h,&hash)||hash!=DuckU64(e+10)||!DuckPaletteCoverage(px,py,x,y,w,h,mode,hi))continue;
++            if(duck_match_counts[slot]==DUCK_MAX_MATCHES)break;
++            duck_match_entries[slot][duck_match_counts[slot]++]=i;
++        }
+     }
+-    if(duck_match_log_budget){--duck_match_log_budget;SDL_Log("[HD models] bank-hint=%d page=%u clut=%u exact-matches=%u palette-candidates=%u rendered=0",duck_bank,p,c,duck_match_counts[slot],examined);}
++    if(duck_match_log_budget&&duck_match_counts[slot]){--duck_match_log_budget;SDL_Log("[HD models] bank-hint=%d page=%u clut=%u exact-matches=%u palette-candidates=%u rendered=0",duck_bank,p,c,duck_match_counts[slot],examined);}
+ }
+-static void DuckApply(Vertex *v,unsigned n,unsigned page,unsigned clut){
+-    if(!duck_enabled||UseSoftwareBackend()||!scaled_vram_render||internal_res<=1||cur_twin!=TWIN_PACK(255,255,0,0))return;
+-    unsigned slot;for(slot=0;slot<duck_pages_count;slot++)if(duck_pages[slot].page==(page&511)&&duck_pages[slot].clut==clut)break;
+-    if(slot==duck_pages_count)return;
++static void DuckApplyEx(Vertex *v,unsigned n,unsigned page,unsigned clut,int is_polygon){
++    DuckAutoInit();
++    if(!duck_enabled||!sprite_atlases_enabled||UseSoftwareBackend()||!scaled_vram_render||internal_res<=1||cur_twin!=TWIN_PACK(255,255,0,0))return;
++    if(v[0].hd_uv[2]!=0.0f)return;
++    unsigned p=page&511u,c=clut&32767u;
++    unsigned p32=p&31u,cy=(c>>6)&511u;
++    if(duck_auto_pages&&!duck_page_has_upload[p32])return;
++    unsigned pver=duck_page_ver[p32],cver=duck_clut_row_ver[cy];
++    unsigned miss_idx=((p*2654435761u)^(c*40503u))&(DUCK_MISS_SLOTS-1u);
++    if(duck_auto_pages){
++        DuckMissEntry *m=&duck_miss_cache[miss_idx];
++        if(m->valid&&m->page==p&&m->clut==c&&m->page_ver==pver&&m->clut_ver==cver)return;
++    }
++    unsigned slot;for(slot=0;slot<duck_pages_count;slot++)if(duck_pages[slot].page==p&&duck_pages[slot].clut==c)break;
++    if(slot==duck_pages_count){
++        if(!duck_auto_pages)return;
++        unsigned mode=(p>>7)&3u;
++        if(mode>1u||((c&63u)*16u+(mode==0u?16u:256u)>1024u))return;
++        if(!DuckLoadIndex())return;
++        if(duck_pages_count<DUCK_MAX_PAGES){
++            slot=duck_pages_count++;
++        }else{
++            /* Prefer evicting a non-matching slot so active HD character/UI pages stay pinned. */
++            unsigned victim=DUCK_MAX_PAGES;
++            for(unsigned k=0;k<DUCK_MAX_PAGES;k++){
++                unsigned idx=(unsigned)((duck_auto_cursor+(int)k)%DUCK_MAX_PAGES);
++                if(duck_resolved_generation[idx]&&duck_match_counts[idx]==0){victim=idx;break;}
++            }
++            if(victim==DUCK_MAX_PAGES)victim=(unsigned)(duck_auto_cursor%DUCK_MAX_PAGES);
++            slot=victim;
++            duck_auto_cursor=(int)((slot+1u)%DUCK_MAX_PAGES);
++        }
++        duck_pages[slot]=(DuckPage){(unsigned short)p,(unsigned short)c};
++        duck_resolved_generation[slot]=0;
++    }
+     if(!duck_resolved_generation[slot])DuckResolve(slot);
++    if(duck_match_counts[slot]==0){
++        if(duck_auto_pages){
++            duck_miss_cache[miss_idx]=(DuckMissEntry){(unsigned short)p,(unsigned short)c,pver,cver,1};
++        }
++        return;
++    }
+     /* Prefer the most specific exact-source rectangle containing every UV.
+      * Equal-area alternatives remain ambiguous, independent of file ordering. */
+     unsigned selected=~0u,best_area=~0u;int ambiguous=0;
+     for(unsigned m=0;m<duck_match_counts[slot];m++){
+         unsigned i=duck_match_entries[slot][m];const unsigned char *e=duck_index+16+(size_t)i*DUCK_RECORD_BYTES;
+         float x=DuckU16(e+2),y=DuckU16(e+4),w=DuckU16(e+6),h=DuckU16(e+8);int inside=1;
+-        for(unsigned j=0;j<n;j++)if(v[j].u<x||v[j].u>=x+w||v[j].v<y||v[j].v>=y+h)inside=0;
++        /* Sprite/rect vertices carry exclusive far edges (tu + w, tv + h), so allow <= x+w and <= y+h. */
++        for(unsigned j=0;j<n;j++)if(v[j].u<x||v[j].u>x+w||v[j].v<y||v[j].v>y+h)inside=0;
+         if(inside){unsigned area=(unsigned)(w*h);if(area<best_area){selected=i;best_area=area;ambiguous=0;}else if(area==best_area)ambiguous=1;}
+     }
+     if(selected==~0u||ambiguous)return;
+     /* New immutable atlas rows do not flush or rebase the pending polygon. */
+     if(duck_failed_entries[selected/8]&(1u<<(selected%8)))return;
+-    DuckImage *image=DuckLoadImage(selected);if(!image){duck_image_failure=1;duck_failed_entries[selected/8]|=(unsigned char)(1u<<(selected%8));if(duck_failure_log_budget){--duck_failure_log_budget;SDL_Log("[HD models] matched-image-rejected file=%s original-retained=1",(const char *)duck_index+16+(size_t)selected*DUCK_RECORD_BYTES+26);}return;}
++    DuckImage *image=DuckLoadImage(selected,p,c);if(!image){duck_image_failure=1;duck_failed_entries[selected/8]|=(unsigned char)(1u<<(selected%8));if(duck_failure_log_budget){--duck_failure_log_budget;SDL_Log("[HD models] matched-image-rejected file=%s original-retained=1",(const char *)duck_index+16+(size_t)selected*DUCK_RECORD_BYTES+26);}return;}
+     const unsigned char *e=duck_index+16+(size_t)selected*DUCK_RECORD_BYTES;
++    float mode_val=is_polygon?5.0f:1.0f;
+     for(unsigned j=0;j<n;j++){
+         v[j].hd_uv[0]=(image->x+(v[j].u-DuckU16(e+2))*image->w/DuckU16(e+6))/HD_ATLAS_WIDTH;
+         v[j].hd_uv[1]=(image->y+(v[j].v-DuckU16(e+4))*image->h/DuckU16(e+8))/HD_ATLAS_HEIGHT;
+-        v[j].hd_uv[2]=5;
++        v[j].hd_uv[2]=mode_val;
+     }
+     duck_ever_submitted=1;if(duck_submitted_polygons!=~0u)++duck_submitted_polygons;
+-    if(!image->logged&&duck_hit_log_budget){image->logged=1;--duck_hit_log_budget;SDL_Log("[HD models] replacement-polygon-submitted bank-hint=%d page=%u clut=%u file=%s vertices=%u gpu-pixels=human-unverified",duck_bank,page&511,clut,(const char *)e+26,n);}
++    if(!image->logged&&duck_hit_log_budget){image->logged=1;--duck_hit_log_budget;SDL_Log("[HD models] replacement-%s-submitted bank-hint=%d page=%u clut=%u file=%s vertices=%u",is_polygon?"polygon":"sprite",duck_bank,p,c,(const char *)e+26,n);}
++}
++static void DuckApply(Vertex *v,unsigned n,unsigned page,unsigned clut){
++    DuckApplyEx(v,n,page,clut,1);
+ }
+ #if PE_NATIVE_STATE_CPU_COMPONENTS
+ static bool SubmitCmdAndWait(void);
+diff --git a/psyz/src/platform/sdl3_gpu.c b/psyz/src/platform/sdl3_gpu.c
+index 519118b..33c1a71 100644
+--- a/psyz/src/platform/sdl3_gpu.c
++++ b/psyz/src/platform/sdl3_gpu.c
+@@ -2070,9 +2070,13 @@ static SDL_GPUTexture *UploadDisplayImage(DisplayImage *image, SDL_Surface *surf
+ 
+     u8 *mapped = SDL_MapGPUTransferBuffer(device, image->transfer, true);
+     if (!mapped) return NULL;
+-    for (unsigned y = 0; y < height; ++y)
+-        memcpy(mapped + (size_t)y * width * 4,
+-               (u8 *)surface->pixels + (size_t)y * surface->pitch, width * 4);
++    if ((size_t)surface->pitch == (size_t)width * 4u) {
++        memcpy(mapped, surface->pixels, (size_t)width * height * 4u);
++    } else {
++        for (unsigned y = 0; y < height; ++y)
++            memcpy(mapped + (size_t)y * width * 4,
++                   (u8 *)surface->pixels + (size_t)y * surface->pitch, width * 4);
++    }
+     SDL_UnmapGPUTransferBuffer(device, image->transfer);
+     SDL_GPUCommandBuffer *cmd = AcquireCmd();
+     if (!cmd) return NULL;
+@@ -2103,8 +2107,117 @@ static MovieFrame *FindMovieFrame(int y) {
+     return NULL;
+ }
+ 
++static SDL_Thread *movie_prefetch_thread;
++static SDL_Mutex *movie_prefetch_mutex;
++static SDL_Condition *movie_prefetch_cond;
++static bool movie_prefetch_quit;
++static bool movie_prefetch_pending;
++static bool movie_prefetch_busy;
++static bool movie_prefetch_ready;
++static char movie_prefetch_req[1024];
++static char movie_prefetch_active[1024];
++static char movie_prefetch_done_path[1024];
++static SDL_Surface *movie_prefetch_surface;
++
++static int SDLCALL MoviePrefetchWorker(void *unused) {
++    (void)unused;
++    for (;;) {
++        char path[1024];
++        SDL_LockMutex(movie_prefetch_mutex);
++        while (!movie_prefetch_quit && !movie_prefetch_pending)
++            SDL_WaitCondition(movie_prefetch_cond, movie_prefetch_mutex);
++        if (movie_prefetch_quit) {
++            SDL_UnlockMutex(movie_prefetch_mutex);
++            return 0;
++        }
++        SDL_strlcpy(path, movie_prefetch_req, sizeof(path));
++        SDL_strlcpy(movie_prefetch_active, path, sizeof(movie_prefetch_active));
++        movie_prefetch_pending = false;
++        movie_prefetch_busy = true;
++        SDL_UnlockMutex(movie_prefetch_mutex);
++
++        SDL_Surface *decoded = LoadHdImage(path);
++        if (decoded && decoded->format != SDL_PIXELFORMAT_RGBA32) {
++            SDL_Surface *conv = SDL_ConvertSurface(decoded, SDL_PIXELFORMAT_RGBA32);
++            SDL_DestroySurface(decoded);
++            decoded = conv;
++        }
++
++        SDL_LockMutex(movie_prefetch_mutex);
++        movie_prefetch_busy = false;
++        movie_prefetch_active[0] = 0;
++        if (movie_prefetch_quit) {
++            SDL_DestroySurface(decoded);
++            SDL_SignalCondition(movie_prefetch_cond);
++            SDL_UnlockMutex(movie_prefetch_mutex);
++            return 0;
++        }
++        SDL_DestroySurface(movie_prefetch_surface);
++        movie_prefetch_surface = decoded;
++        SDL_strlcpy(movie_prefetch_done_path, path, sizeof(movie_prefetch_done_path));
++        movie_prefetch_ready = (decoded != NULL);
++        SDL_SignalCondition(movie_prefetch_cond);
++        SDL_UnlockMutex(movie_prefetch_mutex);
++    }
++}
++
++static void MoviePrefetchEnsureInit(void) {
++    if (movie_prefetch_thread) return;
++    if (!movie_prefetch_mutex) movie_prefetch_mutex = SDL_CreateMutex();
++    if (!movie_prefetch_cond) movie_prefetch_cond = SDL_CreateCondition();
++    if (movie_prefetch_mutex && movie_prefetch_cond) {
++        movie_prefetch_quit = false;
++        movie_prefetch_pending = false;
++        movie_prefetch_ready = false;
++        movie_prefetch_thread = SDL_CreateThread(MoviePrefetchWorker, "pe-fmv-prefetch", NULL);
++    }
++}
++
++static void MoviePrefetchShutdown(void) {
++    if (movie_prefetch_thread) {
++        SDL_LockMutex(movie_prefetch_mutex);
++        movie_prefetch_quit = true;
++        SDL_SignalCondition(movie_prefetch_cond);
++        SDL_UnlockMutex(movie_prefetch_mutex);
++        SDL_WaitThread(movie_prefetch_thread, NULL);
++        movie_prefetch_thread = NULL;
++    }
++    SDL_DestroySurface(movie_prefetch_surface);
++    movie_prefetch_surface = NULL;
++    movie_prefetch_ready = false;
++    movie_prefetch_pending = false;
++    movie_prefetch_done_path[0] = 0;
++    movie_prefetch_req[0] = 0;
++}
++
++static void MoviePrefetchNextFrame(const char *cur_path) {
++    const char *slash = SDL_strrchr(cur_path, '/');
++    const char *bslash = SDL_strrchr(cur_path, '\\');
++    const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
++    if (!sep || !movie_prefetch_thread) return;
++    const char *name = sep + 1;
++    const char *dot = SDL_strrchr(name, '.');
++    if (!dot || dot - name != 6) return;
++    unsigned num = 0;
++    for (int i = 0; i < 6; ++i) {
++        if (name[i] < '0' || name[i] > '9') return;
++        num = num * 10u + (unsigned)(name[i] - '0');
++    }
++    char next_path[1024];
++    size_t prefix = (size_t)(name - cur_path);
++    if (prefix + 16 >= sizeof(next_path)) return;
++    int n = SDL_snprintf(next_path, sizeof(next_path), "%.*s%06u%s", (int)prefix, cur_path, num + 1u, dot);
++    if (n <= 0 || (size_t)n >= sizeof(next_path)) return;
++    SDL_LockMutex(movie_prefetch_mutex);
++    SDL_strlcpy(movie_prefetch_req, next_path, sizeof(movie_prefetch_req));
++    movie_prefetch_pending = true;
++    SDL_SignalCondition(movie_prefetch_cond);
++    SDL_UnlockMutex(movie_prefetch_mutex);
++}
++
+ int Psyz_VideoSetMovieFrame(int page_y, const char *filename) {
+     if (page_y < 0) {
++        MoviePrefetchShutdown();
+         for (unsigned i = 0; i < 2; ++i) {
+             SDL_DestroySurface(movie_frames[i].surface);
+             ReleaseDisplayImage(&movie_frames[i].gpu);
+@@ -2122,14 +2235,41 @@ int Psyz_VideoSetMovieFrame(int page_y, const char *filename) {
+     SDL_DestroySurface(frame->surface);
+     frame->surface = NULL;
+     if (!filename || UseSoftwareBackend()) return 0;
+-    SDL_Surface *source = LoadHdImage(filename);
+-    if (!source) return 0;
+-    if (source->w > 0 && source->w <= 4096 && source->h > 0 && source->h <= 4096)
+-        frame->surface = SDL_ConvertSurface(source, SDL_PIXELFORMAT_RGBA32);
+-    SDL_DestroySurface(source);
++    SDL_Surface *decoded = NULL;
++    if (movie_prefetch_thread) {
++        SDL_LockMutex(movie_prefetch_mutex);
++        while ((movie_prefetch_pending && !SDL_strcmp(movie_prefetch_req, filename)) ||
++               (movie_prefetch_busy && !SDL_strcmp(movie_prefetch_active, filename)))
++            SDL_WaitCondition(movie_prefetch_cond, movie_prefetch_mutex);
++        if (movie_prefetch_ready && !SDL_strcmp(movie_prefetch_done_path, filename)) {
++            decoded = movie_prefetch_surface;
++            movie_prefetch_surface = NULL;
++            movie_prefetch_ready = false;
++            movie_prefetch_done_path[0] = 0;
++        }
++        SDL_UnlockMutex(movie_prefetch_mutex);
++    }
++    if (!decoded) {
++        SDL_Surface *source = LoadHdImage(filename);
++        if (!source) return 0;
++        if (source->w > 0 && source->w <= 4096 && source->h > 0 && source->h <= 4096) {
++            if (source->format == SDL_PIXELFORMAT_RGBA32) {
++                decoded = source;
++            } else {
++                decoded = SDL_ConvertSurface(source, SDL_PIXELFORMAT_RGBA32);
++                SDL_DestroySurface(source);
++            }
++        } else {
++            SDL_DestroySurface(source);
++        }
++    }
++    if (!decoded) return 0;
++    frame->surface = decoded;
+     frame->y = page_y;
+     ++frame->generation;
+-    return frame->surface != NULL;
++    MoviePrefetchEnsureInit();
++    MoviePrefetchNextFrame(filename);
++    return 1;
+ }
+ 
+ static SDL_GPUTexture* PrepareRgb24Display(void) {
+@@ -4179,7 +4319,10 @@ int Draw_PushPrim(u_long* packets, int max_len) {
+             float left=(float)((dialogue_glyph%8)*52+2),top=(float)((dialogue_glyph/8)*52+2);
+             for(int i=0;i<4;i++){vertex_cur[i].hd_uv[0]=(left+((i&1)?48.0f:0.0f))/416.0f;vertex_cur[i].hd_uv[1]=(top+((i&2)?48.0f:0.0f))/520.0f;vertex_cur[i].hd_uv[2]=4.0f;}
+             dialogue_font_batch=font_context;
+-        }else dialogue_glyph=-1;
++        }else {
++            dialogue_glyph=-1;
++            if (isTextured && !atlas) DuckApplyEx(vertex_cur, 4, tpage, clut, 0);
++        }
+         SET_TC_ALL(vertex_cur, tpage, clut);
+         Draw_EnqueueBuffer(4, 6);
+     }
