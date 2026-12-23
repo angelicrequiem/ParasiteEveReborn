@@ -1,0 +1,182 @@
+#ifndef PE1_AYA_H
+#define PE1_AYA_H
+
+/* Aya character / save / stat subsystem.
+ *
+ * Reverse-engineered layout of Aya's persistent character state and the
+ * level/stat derivation tables, captured for the PC port. Offsets and types
+ * are verified against configs/USA/sym.main.txt and the accessor functions
+ * cited per field; fields marked TENTATIVE still need runtime confirmation
+ * (read the live block during gameplay and compare with the status screen).
+ *
+ * Field names that already exist in sym.main.txt are used as-is; anonymous
+ * D_800C0Exx fields carry a proposed name in the comment until renamed.
+ *
+ * ARCHITECTURE NOTE (confirmed by live GDB poke + screenshot): this block is a
+ * MIX of two kinds of fields. PERSISTENT save fields (total_exp, level,
+ * bonus_points, equipped slots, parasite_spell_flags, inventory) hold their
+ * written value. DERIVED CACHE fields (current/max HP at 0x06/0x08 and the
+ * stat block at 0x2A..0x34) are recomputed from the persistent state + the
+ * level tables on resume/refresh, so writing them directly does not stick
+ * (e.g. poking HP=999 reverted to 45/45; raising level recomputed OFFENSE).
+ * For the PC port, treat HP/stats as derived from (level, EXP, bonus alloc).
+ */
+
+#include "common.h"
+#include "pe1/inventory_runtime_types.h"
+
+/* Four-byte entries traversed by Aya_UnlockParasiteSpellById and read by
+ * Inv_GetSlotHighlightState. The table has 20 entries. */
+typedef struct ParasiteSpellEntry {
+    u16 unlockKey;
+    u16 cost;
+} ParasiteSpellEntry;
+
+PE1_STATIC_ASSERT(sizeof(ParasiteSpellEntry) == 4, parasite_spell_entry_size);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(ParasiteSpellEntry, cost) == 2,
+                  parasite_spell_cost_offset);
+void *Aya_GetParasiteSpellUnlockTable(void);
+
+/* ------------------------------------------------------------------------- */
+/* Persistent character/save state, based at 0x800C0E00.                     */
+/* Written at new game (Inv_InitNewGameInventory) and on level-up            */
+/* (Aya_SetTotalExp); read across menu/battle/inventory code.                */
+/* ------------------------------------------------------------------------- */
+/* Seven growth categories, plus two opaque halfwords copied by the
+ * parasite-screen commit loop. Keep that nine-word transfer inside the
+ * declared object without assigning semantics to the trailing words. */
+typedef union AyaStatAllocationWords {
+    u16 levels[7];
+    u16 transfer[9];
+} AyaStatAllocationWords;
+
+PE1_STATIC_ASSERT(sizeof(AyaStatAllocationWords) == 0x12,
+                  aya_stat_allocation_words_size);
+
+typedef struct AyaSaveState {
+    /* 0x00 */ u32 total_exp;            /* g_AyaSaveTotalExp: total accumulated EXP [CONFIRMED 0 at new game] */
+    /* 0x04 */ u8  pad_04[0x02];
+    /* 0x06 */ u16 max_hp;               /* g_AyaHpMax  [CONFIRMED] max HP (status "45/45" right side) */
+    /* 0x08 */ u16 current_hp;           /* g_AyaHpCurrent  [CONFIRMED] current HP (status left side); synced from battle slot +0x0C */
+    /* 0x0A */ u8  level;                /* g_AyaSaveLevel: 0-based, status shows +1 [CONFIRMED 0 -> "LEVEL 1"]; clamp 0..0x62 */
+    /* 0x0B */ u8  new_game_count;       /* Inv_DispatchCommand INV_CMD_START_NEW_GAME adds 1, up to 99 */
+    /* 0x0C */ u8 inventory_slot_count; /* g_AyaInventorySlotCount [CONFIRMED 10 at new game]; <=0x32 */
+    /* 0x0D */ u8 pad_0D[3];
+    /* 0x10 */ u32 bonus_points;         /* g_AyaBonusPoints [CONFIRMED 0 -> "BONUS POINT 0"]; clamp 0x1869F */
+    /* 0x14 */ u8  pad_14[0x0A];
+    /* 0x1E */ u16 pe_bonus_pool;        /* PE bonus carried until level-up (Aya_SetTotalExp) */
+    /* 0x20 */ s8  equipped_weapon_slot; /* g_AyaEquippedWeaponSlot  [CONFIRMED 0 -> "M84F"] equipped weapon inventory slot */
+    /* 0x21 */ u8  pad_21;
+    /* 0x22 */ s8  equipped_armor_slot;  /* g_AyaEquippedArmorSlot  [CONFIRMED 1 -> "N Vest"] equipped armor inventory slot */
+    /* 0x23 */ u8  pad_23;
+    /* 0x24 */ u32 parasite_spell_flags; /* g_AyaParasiteSpellFlags: unlocked-spell bitmask [CONFIRMED 0x1 at new game] */
+
+    /* 0x28..0x35: 7 u16 stat-allocation LEVELS (0-based, status screen shows +1),
+     * written as one 7-entry array in Inv_InitNewGameInventory (loop over
+     * Aya_GetStatGrowthTable) and read via the g_AyaStat* accessors. These are the
+     * bonus-point allocation levels per category (all 0 at new game ->
+     * every status stat shows "1"), NOT the final combat values. */
+    /* 0x28 */ AyaStatAllocationWords stats;
+
+    /* 0x3A */ u8  pad_3A[6];
+    /* 0x40 */ u16 menu_clamp_value;     /* [CONFIRMED 0x3D] set via Menu_ClampRange(0x3D) at init */
+    /* 0x42 */ u8  pad_42[2];
+    /* 0x44 */ u32 blend_color;         /* Saved draw blend color, initialized to 0x404040. */
+    /* 0x48 */ s16 inventory_items[50];   /* g_AyaInventoryItems: 50 item-ID slots */
+} AyaSaveState;                          /* ends at 0xAC, where equipment records begin */
+
+PE1_STATIC_ASSERT(PE1_OFFSETOF(AyaSaveState, inventory_slot_count) == 0x0C,
+                  aya_inventory_capacity_offset);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(AyaSaveState, inventory_items) == 0x48,
+                  aya_inventory_items_offset);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(AyaSaveState, blend_color) == 0x44,
+                  aya_saved_blend_color_offset);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(AyaSaveState, stats.levels) == 0x28,
+                  aya_stat_allocations_offset);
+PE1_STATIC_ASSERT(sizeof(AyaSaveState) == 0xAC, aya_save_state_prefix_size);
+/* The original character prefix and inventory view overlap in saved RAM.
+ * Keep one backing object so equipped slots and item IDs cannot diverge. */
+typedef union PlayerInventoryState {
+    AyaSaveState aya;
+    struct { u8 prefix[0x20]; InventoryRuntime inventory; } runtime;
+} PlayerInventoryState;
+#define g_PlayerInventoryState (g_SaveRuntimeState.player)
+#define g_AyaSaveState (g_PlayerInventoryState.aya)
+#define g_InventoryRuntime (g_PlayerInventoryState.runtime.inventory)
+PE1_STATIC_ASSERT(offsetof(PlayerInventoryState, runtime.inventory.slots) == offsetof(AyaSaveState, inventory_items), player_inventory_slots_alias);
+PE1_STATIC_ASSERT(offsetof(PlayerInventoryState, runtime.inventory.tracked) == offsetof(AyaSaveState, equipped_weapon_slot), player_inventory_weapon_alias);
+PE1_STATIC_ASSERT(offsetof(PlayerInventoryState, runtime.inventory.tracked) + 2 == offsetof(AyaSaveState, equipped_armor_slot), player_inventory_armor_alias);
+/* Retail labels share the canonical fields in the saved character. */
+#define g_AyaHpCurrent (&g_AyaSaveState.current_hp)
+#define g_AyaHpMax (&g_AyaSaveState.max_hp)
+#define g_AyaSaveTotalExp ((s32 *)&g_AyaSaveState.total_exp)
+#define g_AyaInventorySlotCount (&g_AyaSaveState.inventory_slot_count)
+/* Array-style retail labels share the saved character fields. */
+#define g_AyaEquippedWeaponSlot (&g_AyaSaveState.equipped_weapon_slot)
+#define g_AyaEquippedArmorSlot (&g_AyaSaveState.equipped_armor_slot)
+/* Scalar spellings refer to the same saved slot bytes. */
+#define g_EquippedWeaponSlot (g_AyaSaveState.equipped_weapon_slot)
+#define g_EquippedArmorSlot (g_AyaSaveState.equipped_armor_slot)
+#define g_AyaBonusPoints ((s32 *)&g_AyaSaveState.bonus_points)
+#define g_AyaParasiteSpellFlags (&g_AyaSaveState.parasite_spell_flags)
+extern u16 g_AyaStatActiveTimeRate[];
+#define g_AyaStatAgility (g_AyaSaveState.stats.levels)
+#define g_AyaSaveLevel (&g_AyaSaveState.level)
+/* Growth tables have multiple consumers: 32-bit thresholds and initial u16. */
+void *Aya_GetStatGrowthTable(int category);
+void Aya_StatQueryLevelAndSubLevel(int category, int value, int *level, int *sublevel);
+
+/* ------------------------------------------------------------------------- */
+/* Per-level stat record. The level table base is reached via                */
+/* Aya_LookupLevelStats(level) = tableBase + level*0x18 (0x63 levels).       */
+/* Layout and destination-field mappings are verified by Inv_RecalcSlotStats. */
+/* Broader gameplay meanings and units remain tentative.                    */
+/* ------------------------------------------------------------------------- */
+typedef struct AyaLevelStats {
+    /* 0x00 */ u16 hp;        /* [CONFIRMED] base HP per level: 45,49,53,64,67,72,92,... (L0 HP=45 == status "45/45") */
+    /* 0x02 */ u16 offense;   /* [CONFIRMED] base offense: 30,35,40,45,55,60,65,... (NOT the status "OFFENSE 1" allocation level) */
+    /* 0x04 */ u16 defense;   /* [CONFIRMED] base defense: 10,15,20,25,40,50,65,... */
+    /* 0x06 */ u8 battleStat22;  /* Copied to Combatant.stat22. */
+    /* 0x07 */ u8 inventoryCapacity; /* Initial slot capacity, read by Inv_InitNewGameInventory. */
+    /* 0x08 */ s32 battleMaxAtk;  /* Copied to Combatant.maxAtk; units remain tentative. */
+    /* 0x0C */ s32 battleAtbRate;  /* Copied to Combatant.atbRate. */
+    /* 0x10 */ s32 battleAtbStep;  /* Copied to Combatant.atbStep. */
+    /* 0x14 */ u16 statusStep3C;  /* Copied to Combatant.statusStep3C. */
+    /* 0x16 */ u16 statusStep3E; /* Status timer step, read as a halfword. */
+} AyaLevelStats;             /* 0x18 bytes. Table base = *(u32*)0x800A803C + 0x800A8028, indexed level*0x18 (0..0x62). */
+
+PE1_STATIC_ASSERT(PE1_OFFSETOF(AyaLevelStats, statusStep3E) == 0x16,
+                  aya_status_step_offset);
+PE1_STATIC_ASSERT(sizeof(AyaLevelStats) == 0x18, aya_level_stats_size);
+PE1_STATIC_ASSERT(PE1_OFFSETOF(AyaLevelStats, inventoryCapacity) == 7,
+                  aya_level_inventory_capacity_offset);
+AyaLevelStats *Aya_LookupLevelStats(int level);
+void *Aya_GetLevelExpTable(void);
+
+/* EXP threshold table (Aya_GetLevelExpTable): base = *(u32*)0x800A8040 + 0x800A8028,
+ * 4 bytes/level, cumulative EXP to REACH each level [CONFIRMED live]:
+ *   L0=0 L1=3 L2=8 L3=19 L4=28 L5=41 L6=68 L7=104 L8=142 L9=184 L10=240 L11=325 L12=428...
+ * The status screen "NEXT LEVEL" shows exptable[current_level+1] (e.g. 3 at L1, 240 at L10). */
+
+/* Stat derivation entry points (see src/main/aya, src/main/item):
+ *   void *Aya_GetLevelExpTable(void);        // 0x8005DBF8 alias; 4 bytes/level EXP thresholds
+ *   AyaLevelStats *Aya_LookupLevelStats(int level); // tableBase + level*0x18
+ *   int  Aya_StatBinarySearch(...);             // EXP -> level
+ *   void Aya_StatQueryLevelAndSubLevel(int cat, int value, int *outLevel, int *outSublevel);
+ *   void Aya_DeriveStats(int *out_max, int *out_current);
+ *   int  Battle_GetScaledMaxHP(int level);        // (g_StatScaleBase[0]+0x14)*levelHp/20
+ *   void Inv_RecalcSlotStats(void);          // pushes save-state stats into the active battle slot
+ * Stat scaling parameters live in g_StatScaleBase[0..6] (per-category offsets).
+ */
+
+void Inv_RecalcSlotStats(void);
+int Aya_StatBinarySearch(int value, int *table);
+void Aya_StatQueryDistanceAndSubLevel(int kind, int value, int *distance_out, int *sublevel_out);
+int Aya_StatOverflowQuery(int kind, int value);
+int Battle_GetScaledMaxHP(int level);
+void Aya_DeriveStats(int *out_max, int *out_current);
+int Aya_UnlockParasiteSpellById(int key);
+
+#include "pe1/save_blob.h"
+
+#endif /* PE1_AYA_H */
